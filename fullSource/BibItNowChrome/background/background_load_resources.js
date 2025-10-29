@@ -1,119 +1,244 @@
-( function () {
-	
-	// load xml for special chars, journal abbrevs and adjusters, this is, for some reason, different in Safari
-	let specialCharList = new XMLHttpRequest();
-	specialCharList.onreadystatechange = function() {
-		if (this.readyState == 4 && this.status == 200) {
-			BINData.setSpecialCharList(this.responseXML);
-			BINData.increaseBackgroundState();
-			
-			//once special chars available, fetch generalOptions and redirection schemes from local storage and update them here. Must load format strings prior to schemes!
-			const requests = [ ["generalOptions",BINData.setGeneralOptions], ["redirectionSchemeFormatStrings",BINData.setRedirectionFormatStrings],["redirectionSchemes",BINData.setRedirectionSchemes] , ["citationFormats",BINData.setCitationFormats] ];
-			for (let i = 0; i<requests.length; ++i) {
-				let reqString = requests[i][0];
-				chrome.storage.local.get(reqString, function(options) {
-						if (chrome.runtime.lastError) {
-							console.error(chrome.runtime.lastError);
-						} else {
-							if (options != null && (options = options[reqString]) != null) {
-								requests[i][1](options,1);
-							}
-						}
-						BINData.increaseBackgroundState();
+(function () {
+	const fetchTextResource = async (resourcePath) => {
+		const response = await fetch(chrome.runtime.getURL(resourcePath));
+		if (!response.ok) {
+			throw new Error(`Failed to fetch ${resourcePath}: ${response.status}`);
+		}
+		return response.text();
+	};
+
+	const decodeXmlEntities = (value) => {
+		if (value == null) return "";
+		return value
+			.replace(/&lt;/g, "<")
+			.replace(/&gt;/g, ">")
+			.replace(/&amp;/g, "&")
+			.replace(/&apos;/g, "'")
+			.replace(/&quot;/g, '"')
+			.replace(/&#(x?[0-9a-fA-F]+);/g, (_, code) => {
+				const isHex = code.startsWith("x") || code.startsWith("X");
+				const parsed = parseInt(isHex ? code.slice(1) : code, isHex ? 16 : 10);
+				return Number.isNaN(parsed) ? _ : String.fromCharCode(parsed);
+			});
+	};
+
+	const parseAttributes = (attributeString) => {
+		const attributes = {};
+		const attrRegex = /([\w:-]+)="([^"]*)"/g;
+		let attrMatch;
+		while ((attrMatch = attrRegex.exec(attributeString)) !== null) {
+			attributes[attrMatch[1]] = attrMatch[2];
+		}
+		return attributes;
+	};
+
+	const parseCharTable = (xmlText) => {
+		const characterRegex = /<character\b([^>]*)>([\s\S]*?)<\/character>/gi;
+		const latexRegex = /<latex>([\s\S]*?)<\/latex>/i;
+		const mathLatexRegex = /<mathlatex>([\s\S]*?)<\/mathlatex>/i;
+		const abbrevRegex = /<abbrev>([\s\S]*?)<\/abbrev>/i;
+		const characters = new Map();
+
+		let match;
+		while ((match = characterRegex.exec(xmlText)) !== null) {
+			const attributes = parseAttributes(match[1]);
+			const id = attributes.id;
+			if (id == null) continue;
+
+			const latexMatch = match[2].match(latexRegex);
+			const mathLatexMatch = match[2].match(mathLatexRegex);
+			const abbrevMatch = match[2].match(abbrevRegex);
+
+			characters.set(String(id), Object.freeze({
+				mode: attributes.mode || null,
+				latex: latexMatch ? decodeXmlEntities(latexMatch[1]) : "",
+				mathlatex: mathLatexMatch ? decodeXmlEntities(mathLatexMatch[1]) : null,
+				abbrev: abbrevMatch ? decodeXmlEntities(abbrevMatch[1]) : null,
+			}));
+		}
+
+		return Object.freeze(characters);
+	};
+
+	const parseJournalAbbrevs = (xmlText) => {
+		const letterRegex = /<letter\b([^>]*)>([\s\S]*?)<\/letter>/gi;
+		const letters = new Map();
+
+		let letterMatch;
+		while ((letterMatch = letterRegex.exec(xmlText)) !== null) {
+			const letterAttributes = parseAttributes(letterMatch[1]);
+			const letterId = letterAttributes.id;
+			if (letterId == null) continue;
+
+			const journalMap = new Map();
+			const journalRegex = /<journal\b([^>]*)>([\s\S]*?)<\/journal>/gi;
+			let journalMatch;
+			while ((journalMatch = journalRegex.exec(letterMatch[2])) !== null) {
+				const journalAttributes = parseAttributes(journalMatch[1]);
+				const ident = journalAttributes.ident;
+				const abbrev = journalAttributes.abbrev;
+				if (ident == null || abbrev == null) continue;
+				journalMap.set(decodeXmlEntities(ident), decodeXmlEntities(abbrev));
+			}
+
+			letters.set(String(letterId), Object.freeze(journalMap));
+		}
+
+		return Object.freeze(letters);
+	};
+
+	const loadSpecialCharsAndOptions = async () => {
+		let specialCharsText;
+		try {
+			specialCharsText = await fetchTextResource("nameResources/charTable.xml");
+		} catch (error) {
+			console.error("Failed to load charTable.xml:", error);
+			return;
+		}
+
+		try {
+			const parsedChars = parseCharTable(specialCharsText);
+			BINData.setSpecialCharList(parsedChars);
+		} catch (error) {
+			console.error("Failed to parse charTable.xml:", error);
+			return;
+		}
+
+		BINData.increaseBackgroundState();
+
+		const storageRequests = [
+			["generalOptions", BINData.setGeneralOptions],
+			["redirectionSchemeFormatStrings", BINData.setRedirectionFormatStrings],
+			["redirectionSchemes", BINData.setRedirectionSchemes],
+			["citationFormats", BINData.setCitationFormats],
+		];
+
+		await Promise.all(
+			storageRequests.map(async ([key, setter]) => {
+				try {
+					const result = await chrome.storage.local.get(key);
+					const value = result?.[key];
+					if (value != null) {
+						setter(value, 1);
 					}
-				);
-			}
-		}
-	};
-	specialCharList.open("GET", "/nameResources/charTable.xml", true);
-	specialCharList.responseType = 'document';
-	specialCharList.send();
-	
-	//fetch displayOptions from local storage and update them here
-	chrome.storage.local.get("displayOptions", function(options) {
-			if (chrome.runtime.lastError) {
-				console.error(chrome.runtime.lastError);
-			} else {
-				if (options != null && (options = options.displayOptions) != null) {
-					BINData.setDisplayOptions(options,1);
+				} catch (error) {
+					console.error(`Failed to load ${key} from storage:`, error);
+				} finally {
+					BINData.increaseBackgroundState();
 				}
-			}
-			BINData.increaseBackgroundState();
-		}
-	);
+			}),
+		);
+	};
 
-	//load xml for journal abbreviations 
-	let journalAbbrevList = new XMLHttpRequest();
-	journalAbbrevList.onreadystatechange = function() {
-		if (this.readyState == 4 && this.status == 200) {
-			BINData.setJournalAbbrevList(this.responseXML);
+	const loadDisplayOptions = async () => {
+		try {
+			const result = await chrome.storage.local.get("displayOptions");
+			const options = result?.displayOptions;
+			if (options != null) {
+				BINData.setDisplayOptions(options, 1);
+			}
+		} catch (error) {
+			console.error("Failed to load displayOptions from storage:", error);
+		} finally {
 			BINData.increaseBackgroundState();
 		}
 	};
-	journalAbbrevList.open("GET", "/nameResources/journalAbbrevs.xml", true);
-	journalAbbrevList.responseType = 'document';
-	journalAbbrevList.send();
 
-	//load json for url matching
-	let urlSpecificAdjusterList = new XMLHttpRequest();
-	urlSpecificAdjusterList.onreadystatechange = function() {
-		if (this.readyState == 4 && this.status == 200) {
-			//try parse to json
-			let success = true, json = [];
-			try {
-				json = JSON.parse(this.responseText);
-			} catch(exception) {
-				json =  [];
-				success = false;
-			}
-			//if successful, check list integrity
-			if (success && !(BINURLMatcher.checkURLList(json))) {
-				json = [];
-			}
-			BINData.setUrlSpecificAdjusterList(json);
+	const loadJournalAbbreviations = async () => {
+		try {
+			const xmlText = await fetchTextResource("nameResources/journalAbbrevs.xml");
+			const parsed = parseJournalAbbrevs(xmlText);
+			BINData.setJournalAbbrevList(parsed);
+			BINData.increaseBackgroundState();
+		} catch (error) {
+			console.error("Failed to load journalAbbrevs.xml:", error);
 			BINData.increaseBackgroundState();
 		}
 	};
-	urlSpecificAdjusterList.open("GET", "/nameResources/urlSpecificAdjusterList.json", true);
-	urlSpecificAdjusterList.responseType = 'text';
-	urlSpecificAdjusterList.send();
-	
-	//load json for url matching
-	let publisherAddressList = new XMLHttpRequest();
-	publisherAddressList.onreadystatechange = function() {
-		if (this.readyState == 4 && this.status == 200) {
-			let json = [[],[]];
-			try {
-				json = JSON.parse(this.responseText);
-			} catch(exception) {
-				json =  [[],[]];
+
+	const loadUrlSpecificAdjusters = async () => {
+		try {
+			const response = await fetch(chrome.runtime.getURL("nameResources/urlSpecificAdjusterList.json"));
+			if (!response.ok) {
+				throw new Error(`Failed to fetch nameResources/urlSpecificAdjusterList.json: ${response.status}`);
 			}
-			BINData.setPublisherAddressList(json[0]);
-			BINData.setCityList(json[1]);
+
+			let adjusters;
+			try {
+				adjusters = await response.json();
+			} catch (error) {
+				console.error("Unable to parse urlSpecificAdjusterList.json:", error);
+				adjusters = [];
+			}
+
+			if (!BINURLMatcher.checkURLList(adjusters)) {
+				adjusters = [];
+			}
+
+			BINData.setUrlSpecificAdjusterList(Array.isArray(adjusters) ? adjusters : []);
 			BINData.increaseBackgroundState();
+		} catch (error) {
+			console.error("Failed to load urlSpecificAdjusterList.json:", error);
 		}
 	};
-	publisherAddressList.open("GET", "/nameResources/publisherInfo.json", true);
-	publisherAddressList.responseType = 'text';
-	publisherAddressList.send();
-	
-	//load schemata
-	let schemata = new XMLHttpRequest();
-	schemata.onreadystatechange = function() {
-		if (this.readyState == 4 && this.status == 200) {
-			//try parse to json
-			let json = [];
-			try {
-				json = JSON.parse(this.responseText);
-			} catch(exception) {
-				json =  [];
+
+	const loadPublisherInfo = async () => {
+		try {
+			const response = await fetch(chrome.runtime.getURL("nameResources/publisherInfo.json"));
+			if (!response.ok) {
+				throw new Error(`Failed to fetch nameResources/publisherInfo.json: ${response.status}`);
 			}
-			//TODO integrity check
-			BINData.setSchemata(json);
+
+			let data;
+			try {
+				data = await response.json();
+			} catch (error) {
+				console.error("Unable to parse publisherInfo.json:", error);
+				data = [[], []];
+			}
+
+			const publisherAddresses = Array.isArray(data) && data.length >= 1 ? data[0] : [];
+			const cityList = Array.isArray(data) && data.length >= 2 ? data[1] : [];
+			BINData.setPublisherAddressList(publisherAddresses);
+			BINData.setCityList(cityList);
 			BINData.increaseBackgroundState();
+		} catch (error) {
+			console.error("Failed to load publisherInfo.json:", error);
 		}
 	};
-	schemata.open("GET", "/nameResources/schemata.json", true);
-	schemata.responseType = 'text';
-	schemata.send();
+
+	const loadSchemata = async () => {
+		try {
+			const response = await fetch(chrome.runtime.getURL("nameResources/schemata.json"));
+			if (!response.ok) {
+				throw new Error(`Failed to fetch nameResources/schemata.json: ${response.status}`);
+			}
+
+			let schemata;
+			try {
+				schemata = await response.json();
+			} catch (error) {
+				console.error("Unable to parse schemata.json:", error);
+				schemata = [];
+			}
+
+			BINData.setSchemata(Array.isArray(schemata) ? schemata : []);
+			BINData.increaseBackgroundState();
+		} catch (error) {
+			console.error("Failed to load schemata.json:", error);
+		}
+	};
+
+	const loadResources = async () => {
+		await Promise.all([
+			loadSpecialCharsAndOptions(),
+			loadDisplayOptions(),
+			loadJournalAbbreviations(),
+			loadUrlSpecificAdjusters(),
+			loadPublisherInfo(),
+			loadSchemata(),
+		]);
+	};
+
+	loadResources().catch(console.error);
 }());

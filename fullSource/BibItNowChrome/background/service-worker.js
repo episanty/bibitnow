@@ -8,7 +8,9 @@ importScripts(
   './background_url.js',
   './background_load_core.js',
   './background_load_resources.js',
-  './background_resources.js'
+  './background_resources.js',
+  './parser/background_parse_bib.js',
+  './background_interaction.js'
 );
 
 // Tiny self-checks so you can confirm everything loaded.

@@ -21,6 +21,9 @@ const BINInteraction = ( function () {
 	//flag that allows auto copy once if true
 	var allowAutoCopy = false;
 	var allowAutoDownload = false;
+
+	//track currently loaded adjuster helpers
+	let currentPrefselectorModule = null;
 	
 	
 	/*common functions for all browsers*/
@@ -459,48 +462,65 @@ const BINInteraction = ( function () {
 		return formats;
 	}
 	
-	// function to flush all globals for new fetch
+		// function to flush all globals for new fetch
 	function flushAllGlobals() {
 
 		//flush parsed data for next fetch
 		parsedData = { msgType: "background_bibdata_popup" , tab_id: "" , citation_download_status: 0  };
 		
 		//reset global prefselector object
+		currentPrefselectorModule = null;
 		BINPrefselector = null;
-		
-		//remove any preformatting and prefselector script
-		let element = document.getElementById("preformatting");
-		if (element != null) element.parentNode.removeChild(element);
-		element = document.getElementById("prefselecting");
-		if (element != null) element.parentNode.removeChild(element);
+		BINPreformatter = null;
 	}
 
-	// function to load preformatting script
-	function loadAdjusterScripts(sourceList) {
+	// function to load preformatting and prefselector scripts in the service worker
+	function loadAdjusterScripts(prefselectorSource, preformatterSource) {
 		
-		//script element ids and preformatting flag
-		const elemIds = ["prefselecting","preformatting"];
+		// reset previously loaded helpers
+		currentPrefselectorModule = null;
+		BINPrefselector = null;
+		BINPreformatter = null;
+		
 		let preformatting = false;
-
-		//if sources available, add scripts
-		for (let i = 0; i<2; ++i) {
-			let source = sourceList[i];
-			if (source != null && source != "") {
-				
-				//add script object
-				let scrObj = document.createElement( 'script' );
-				
-				//set prefselectorSource and id
-				scrObj.setAttribute( 'src', source );
-				scrObj.setAttribute( 'id', elemIds[i] );
-				
-				//append script, later assumed that prefselectorMsg is returned by prefselector script
-				document.body.appendChild(scrObj);
-				if (i == 1) preformatting = true;
+		
+		// helper to import a resource packaged with the extension
+		function importExtensionScript(resourcePath) {
+			if (resourcePath == null || resourcePath === "") return;
+			const normalizedPath = resourcePath.replace(/^\//, "");
+			const url = chrome.runtime.getURL(normalizedPath);
+			importScripts(url);
+		}
+		
+		// load prefselector if available
+		if (prefselectorSource != null && prefselectorSource !== "") {
+			try {
+				importExtensionScript(prefselectorSource);
+				if (typeof BINPrefselector === "object" && BINPrefselector != null) {
+					currentPrefselectorModule = BINPrefselector;
+				}
+			} catch (error) {
+				console.error("Failed to load prefselector script:", prefselectorSource, error);
+				currentPrefselectorModule = null;
+				BINPrefselector = null;
 			}
 		}
 		
-		return preformatting;
+		// load preformatter if available
+		if (preformatterSource != null && preformatterSource !== "") {
+			try {
+				importExtensionScript(preformatterSource);
+				if (typeof BINPreformatter === "object" && BINPreformatter != null) {
+					preformatting = true;
+				}
+			} catch (error) {
+				console.error("Failed to load preformatter script:", preformatterSource, error);
+				preformatting = false;
+				BINPreformatter = null;
+			}
+		}
+		
+		return { preformatting: preformatting, prefselector: currentPrefselectorModule };
 	}
 	
 	// function to handle unparsed meta data
@@ -601,27 +621,11 @@ const BINInteraction = ( function () {
 				if (command === "browser_action_autocopy") {
 					//open extension popup with ability to perform auto copy
 					allowAutoCopy = true;
-					chrome.browserAction.openPopup(
-						function(response) {
-							if (chrome.runtime.lastError) {
-								doNothing();
-							} else {
-								doNothing();
-							}
-						}
-					);
+					chrome.action.openPopup().catch(() => { doNothing(); });
 				} else if (command === "browser_action_autodownload") {
 					//open extension popup with ability to perform auto copy
 					allowAutoDownload = true;
-					chrome.browserAction.openPopup(
-						function(response) {
-							if (chrome.runtime.lastError) {
-								doNothing();
-							} else {
-								doNothing();
-							}
-						}
-					);
+					chrome.action.openPopup().catch(() => { doNothing(); });
 				}
 			}
 		}
@@ -677,14 +681,24 @@ const BINInteraction = ( function () {
 	
     //function to execute script
     function injectScript(tabId,filename,onFulfilled,onError) {
-            chrome.tabs.executeScript(tabId, { file: filename }, function(response) {
-                    if (chrome.runtime.lastError) {
-                        console.error(chrome.runtime.lastError);
-                    } else {
-                        onFulfilled(response);
+        const normalizedPath = filename != null ? filename.replace(/^\//, "") : "";
+        chrome.scripting.executeScript(
+            {
+                target: { tabId: tabId },
+                files: [normalizedPath]
+            },
+            function(injectionResults) {
+                if (chrome.runtime.lastError) {
+                    console.error(chrome.runtime.lastError);
+                    if (typeof(onError) === "function") {
+                        onError(chrome.runtime.lastError);
                     }
+                } else if (typeof(onFulfilled) === "function") {
+                    const results = Array.isArray(injectionResults) ? injectionResults.map((entry) => entry.result) : [];
+                    onFulfilled(results);
                 }
-            );
+            }
+        );
     }
     
     // function to send messages
@@ -769,7 +783,7 @@ const BINInteraction = ( function () {
 		lastWorkingTabId = tabId;
 		
 		//get option page base url
-		let optionPageURL = chrome.extension.getURL(descriptionPageLocation);
+		let optionPageURL = chrome.runtime.getURL(descriptionPageLocation);
 		
 		//close option page previously opened
 		if (optionPageId != null) {
@@ -990,81 +1004,70 @@ const BINInteraction = ( function () {
 			prefselector = BINURLMatcher.getAdjusters(curURL,BINData.getUrlSpecificAdjusterList());
 		}
 		
-		//if url registered, make another xml request to obtain prefselectors and load preformatting script, and then request data from content script in a separate step. Otherwise, simply request data from content script
+		//if url registered, load prefselector/preformatter in the worker. Otherwise, fall back to generic extraction.
 		parsedData["preformatting"] = false;
+		let prefselectorModule = null;
 		if (prefselector != null) {
 			
 			//save domain and top-level domain temporarily in parsedData
 			parsedData["domain"] = prefselector.domain;
 			parsedData["top_level_domain"] = prefselector.top;
 			
-			//temporarily save names for preformatting script in curURL
-			curURL = prefselector.preformatter;
-			prefselector = prefselector.prefselector;
+			//determine script paths (if any)
+			const preformatterName = prefselector.preformatter;
+			const prefselectorName = prefselector.prefselector;
+			const preformatterPath = (preformatterName != null && preformatterName !== "") ? "/background/preformatters/" + preformatterName + ".js" : null;
+			const prefselectorPath = (prefselectorName != null && prefselectorName !== "") ? "/extractors/prefselectors/" + prefselectorName + ".js" : null;
 			
-			//preformatting script
-			if (curURL != null && curURL != "") curURL = "/background/preformatters/" + curURL + ".js";
-			
-			//prefselector script
-			if (prefselector != null && prefselector != "") prefselector = "/extractors/prefselectors/" + prefselector + ".js";
-			
-			//load scripts
-			parsedData["preformatting"] = loadAdjusterScripts([prefselector,curURL]);
+			//load scripts and store status
+			const adjusters = loadAdjusterScripts(prefselectorPath, preformatterPath);
+			parsedData["preformatting"] = adjusters.preformatting;
+			prefselectorModule = adjusters.prefselector;
 		}
 		
-		
-		//get prefselector
-		prefselector = document.getElementById("prefselecting");
-                
-        //send data extraction request once script is injected and prefselecting script is either loaded or determined to not be available
-		if (prefselector == null) {
-			// request data extraction without preferred selectors, deal with pdf case here
-            requestDataExtraction(tabId, { msgType: "background_request_bibdata_extractor" , dateKeywords: BINParser.getDateKeywords() , pdfFallback: "" , enablePDFFallback: enablePDFFallback });
-
-		} else {
-            
-			prefselector.onload = function () { 
-				//set preferred selectors
-				let prefselectorMsg;
-				if (BINPrefselector == null || typeof BINPrefselector == 'undefined') {
-					prefselectorMsg = { msgType: "background_request_bibdata_extractor" };
-				} else {
-					prefselectorMsg = BINPrefselector.prefselectorMsg;
-					if (prefselectorMsg == null || typeof(prefselectorMsg) != 'object') prefselectorMsg = {};
-					
-					// add msgType if not already included
-					prefselectorMsg["msgType"] = "background_request_bibdata_extractor";
-					
-					// add date keywords
-					prefselectorMsg["dateKeywords"] = BINParser.getDateKeywords();
-                    
-                    //tell meta extractor whether pdf fallback is wanted
-                    prefselectorMsg["enablePDFFallback"] = enablePDFFallback;
-                    
-                    //set default for page-specific automatic pdf fallback
-                    prefselectorMsg["automaticPDFFallback"] = true;
-                    
-                    //get fallback url, make sure that untrusted fallback URL function only changes the path, not the domain (since in Firefox, the fallback url is opened via a click, same-origin policy does not apply by default in Firefox, so a manual check is needed)
-                    if (pdfFallback != "") {
-                        let domNoPath = pdfFallback.replace(/^[^\:\/]*[\:\/\s]*/i,"").replace(/\/.*$/gi,"");
-                        pdfFallback = (BINPrefselector.getFallbackURL != null) ? BINPrefselector.getFallbackURL(pdfFallback) : "";
-                        pdfFallback = pdfFallback != null && typeof(pdfFallback) == 'string' && pdfFallback.length > 0 ? pdfFallback.replace(/[\.]+pdf[\s]*$/gi,"") : "";
-                        if (pdfFallback != "") {
-                            if (domNoPath != pdfFallback.replace(/^[^\:\/]*[\:\/\s]*/i,"").replace(/[\s]*\/.*$/gi,"")) {
-                                pdfFallback = "";
-                            }
-                        }
-                    }
-                    prefselectorMsg["pdfFallback"] = pdfFallback;
-                    
-                    //inform popup of pdf fallback mode
-                    if (pdfFallback != "") sendMsg({ msgType: "background_load_abstract_page_popup" },doNothing);
-				}
-				
-				// adjusted data extraction request
-				requestDataExtraction(tabId, prefselectorMsg); 
+		//build prefselector message (or default) and initiate extraction
+		let prefselectorMsg;
+		let finalPdfFallback = "";
+		if (prefselectorModule == null || typeof prefselectorModule === "undefined") {
+			prefselectorMsg = {
+				msgType: "background_request_bibdata_extractor",
+				dateKeywords: BINParser.getDateKeywords(),
+				pdfFallback: "",
+				enablePDFFallback: enablePDFFallback
 			};
+		} else {
+			let moduleMsg = prefselectorModule.prefselectorMsg;
+			if (moduleMsg == null || typeof moduleMsg != 'object') {
+				moduleMsg = {};
+			} else {
+				moduleMsg = Object.assign({}, moduleMsg);
+			}
+			
+			moduleMsg["msgType"] = "background_request_bibdata_extractor";
+			moduleMsg["dateKeywords"] = BINParser.getDateKeywords();
+			moduleMsg["enablePDFFallback"] = enablePDFFallback;
+			moduleMsg["automaticPDFFallback"] = true;
+			
+			if (pdfFallback != "") {
+				const domNoPath = pdfFallback.replace(/^[^\:\/]*[\:\/\s]*/i,"").replace(/\/.*$/gi,"");
+				let candidate = (prefselectorModule.getFallbackURL != null) ? prefselectorModule.getFallbackURL(pdfFallback) : "";
+				candidate = candidate != null && typeof(candidate) == 'string' && candidate.length > 0 ? candidate.replace(/[\.]+pdf[\s]*$/gi,"") : "";
+				if (candidate != "") {
+					const candidateDomain = candidate.replace(/^[^\:\/]*[\:\/\s]*/i,"").replace(/[\s]*\/.*$/gi,"");
+					if (domNoPath != candidateDomain) {
+						candidate = "";
+					}
+				}
+				finalPdfFallback = candidate;
+			}
+			
+			moduleMsg["pdfFallback"] = finalPdfFallback;
+			if (finalPdfFallback != "") sendMsg({ msgType: "background_load_abstract_page_popup" },doNothing);
+			
+			prefselectorMsg = moduleMsg;
 		}
+		
+		requestDataExtraction(tabId, prefselectorMsg);
 	}
 	
 	// take working tab and prepare data extraction or send parsed data to popup if cached! Different logic on Safari
@@ -1138,49 +1141,66 @@ const BINInteraction = ( function () {
 	function validateCitationDownload(downloadData, metaData) {
 		//check download status. if -2, then try another request from global context. The latter, however, only works on the same context as the active tab, or on whitelisted URLs
 		if (downloadData != null && downloadData["citation_download_status"] == -2) {
-            //check if permission request needed
-            try {
-                let citation = new XMLHttpRequest();
-                citation.onreadystatechange = function() {
-                    
-                    if (this.readyState == 4) {
-                        let result = downloadData;
-                        if (this.status == 200) {
-                            result["citation_download"] = this.responseText.slice(0,200000); //restrict size to be dealt with later
-                            result["citation_download_status"] = result["citation_download"] != null && result["citation_download"] != "" ? 3 : 2; //signal whether the request has worked
-                            parseMetaData(result, metaData);
-                        } else {
-                            parseMetaData(null, metaData);
-                        }
-                        
-                    }
-                };
-                citation.open(downloadData["citation_download_method"], downloadData["citation_download"], true);
-                citation.timeout = downloadData["citation_download_timeout"];
-                citation.responseType = 'text';
-                citation.withCredentials = true;
-                
-                //get content type
-                let headerContent = metaData["citation_download_content_type"];
-                if (headerContent != null && typeof(headerContent) == 'string' && headerContent.length > 0) {
-                    citation.setRequestHeader("Content-Type", headerContent);
-                }
-                
-                //get cookie cookie policy
-                headerContent = metaData["citation_download_cookie"];
-                if (headerContent != null && typeof(headerContent) == 'string' && headerContent.length > 0) {
-                    citation.setRequestHeader("Content-Type", headerContent);
+            const url = downloadData["citation_download"];
+            if (url == null || url === "") {
+                parseMetaData(null, metaData);
+                return;
+            }
+
+            const method = (downloadData["citation_download_method"] || "GET").toUpperCase();
+            const timeout = downloadData["citation_download_timeout"];
+
+            (async () => {
+                const controller = new AbortController();
+                let timeoutId = null;
+                if (typeof(timeout) === "number" && timeout > 0) {
+                    timeoutId = setTimeout(() => controller.abort(), timeout);
                 }
 
-                //get request body from metaData again
-                if (metaData["citation_download_requestbody"] != "") {
-                    citation.send(metaData["citation_download_requestbody"]);
-                } else {
-                    citation.send();
+                const headers = {};
+                let headerContent = metaData["citation_download_content_type"];
+                if (headerContent != null && typeof(headerContent) == 'string' && headerContent.length > 0) {
+                    headers["Content-Type"] = headerContent;
                 }
-            } catch(exception) {
-                parseMetaData(null, metaData);
-            }
+                headerContent = metaData["citation_download_cookie"];
+                if (headerContent != null && typeof(headerContent) == 'string' && headerContent.length > 0) {
+                    console.warn("Skipping unsupported Cookie header for citation download request.");
+                }
+
+                const requestInit = {
+                    method: method,
+                    credentials: "include",
+                    headers: headers,
+                    signal: controller.signal
+                };
+
+                if (metaData["citation_download_requestbody"] != null && metaData["citation_download_requestbody"] !== "") {
+                    requestInit["body"] = metaData["citation_download_requestbody"];
+                }
+
+                try {
+                    const response = await fetch(url, requestInit);
+                    if (timeoutId != null) clearTimeout(timeoutId);
+
+                    if (response.ok) {
+                        const text = await response.text();
+                        const result = downloadData;
+                        result["citation_download"] = (text || "").slice(0,200000); //restrict size to be dealt with later
+                        result["citation_download_status"] = result["citation_download"] != null && result["citation_download"] != "" ? 3 : 2; //signal whether the request has worked
+                        parseMetaData(result, metaData);
+                    } else {
+                        parseMetaData(null, metaData);
+                    }
+                } catch (error) {
+                    if (timeoutId != null) clearTimeout(timeoutId);
+                    if (error.name === "AbortError") {
+                        console.warn("Citation download aborted due to timeout.");
+                    } else {
+                        console.error("Citation download failed:", error);
+                    }
+                    parseMetaData(null, metaData);
+                }
+            })();
 		} else {
 			parseMetaData(downloadData, metaData);
 		}

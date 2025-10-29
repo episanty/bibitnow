@@ -24,6 +24,17 @@
   
 	"background": { "service_worker": "background/service-worker.js" },
 	
+	"web_accessible_resources": [
+		{
+			"resources": [
+				"extractors/bib_meta.js",
+				"extractors/prefselectors/*.js",
+				"background/preformatters/*.js"
+			],
+			"matches": ["<all_urls>"]
+		}
+	],
+	
 	"commands": {
 		"_execute_action": {
 			"suggested_key": {
